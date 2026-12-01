@@ -6,6 +6,7 @@
 #include "RigidBody2D.hpp"
 #include "Collision2D.hpp"
 #include "GerenteColisao.hpp"
+#include "PathFind.hpp"
 
 const int LARGURA_MAPA = 25;
 const int ALTURA_MAPA = 15;
@@ -18,6 +19,11 @@ const int PONTOS_MOEDA = 10;
 const int QUANTIDADE_MOEDAS = 5;
 const int QUANTIDADE_ESPINHOS = 3;
 const float TEMPO_INVULNERAVEL = 1.0f;
+
+const int QUANTIDADE_INIMIGOS = 1;
+const float VELOCIDADE_INIMIGO = 120.0f;
+const float INTERVALO_RECALCULO = 0.5f;
+const float DISTANCIA_MINIMA_INIMIGO = 5.0f * TILE_SIZE;
 
 struct Jogador {
     RigidBody2D corpo;
@@ -41,6 +47,15 @@ struct Item {
     Vector2D posicao;
     Collision2D forma;
     bool ativo = true;
+};
+
+struct Inimigo {
+    EntityId id = 0;
+    RigidBody2D corpo;
+    Collision2D forma;
+    std::vector<Vector2D> caminho;
+    std::size_t proximoPonto = 0;
+    float tempoParaRecalcular = 0.0f;
 };
 
 void gerarSala(TileMap& mapa, unsigned semente) {
@@ -116,12 +131,42 @@ void posicionarItens(std::vector<Item>& itens, const TileMap& mapa, const Jogado
     }
 }
 
+void posicionarInimigos(std::vector<Inimigo>& inimigos, const TileMap& mapa,
+    const Jogador& jogador, GerenteColisao& gerente) {
+    inimigos.clear();
+    for (int i = 0; i < QUANTIDADE_INIMIGOS; ++i) {
+        Inimigo inimigo;
+        inimigo.id = gerente.novoId();
+        inimigo.forma.halfExtents = Vector2D(20.0f, 20.0f);
+
+        float maiorDistancia = -1.0f;
+        for (int tentativa = 0; tentativa < 50; ++tentativa) {
+            int col = 0;
+            int row = 0;
+            mapa.randomEmptyCell(col, row);
+            const Vector2D candidata = mapa.toWorld(col, row);
+            const float distancia = (candidata - jogador.corpo.position).length();
+
+            if (distancia > maiorDistancia) {
+                maiorDistancia = distancia;
+                inimigo.corpo.position = candidata;
+            }
+            if (distancia >= DISTANCIA_MINIMA_INIMIGO) {
+                inimigo.corpo.position = candidata;
+                break;
+            }
+        }
+        inimigos.push_back(inimigo);
+    }
+}
+
 void iniciarSala(TileMap& mapa, Jogador& jogador, Saida& saida, std::vector<Item>& itens,
-    GerenteColisao& gerente, unsigned semente) {
+    std::vector<Inimigo>& inimigos, GerenteColisao& gerente, unsigned semente) {
     gerarSala(mapa, semente);
     posicionarJogador(jogador, mapa);
     posicionarSaida(saida, mapa, jogador);
     posicionarItens(itens, mapa, jogador, saida, gerente);
+    posicionarInimigos(inimigos, mapa, jogador, gerente);
 }
 
 Vector2D lerDirecao() {
@@ -184,8 +229,46 @@ void atualizarJogador(Jogador& jogador, const TileMap& mapa) {
     }
 }
 
+void atualizarInimigo(Inimigo& inimigo, const Jogador& jogador, const TileMap& mapa) {
+    inimigo.tempoParaRecalcular -= DT;
+    if (inimigo.tempoParaRecalcular <= 0.0f) {
+        const PathFind buscador(mapa.data(), mapa.width(), mapa.height());
+        inimigo.caminho = buscador.findPath(inimigo.corpo.position, jogador.corpo.position);
+        inimigo.proximoPonto = (inimigo.caminho.size() > 1) ? 1 : 0;
+        inimigo.tempoParaRecalcular = INTERVALO_RECALCULO;
+    }
+
+    inimigo.corpo.velocity = Vector2D(0.0f, 0.0f);
+
+    if (inimigo.proximoPonto < inimigo.caminho.size()) {
+        const Vector2D alvo = inimigo.caminho[inimigo.proximoPonto];
+        const Vector2D ate = alvo - inimigo.corpo.position;
+
+        if (ate.length() < 4.0f) {
+            inimigo.proximoPonto++;
+        }
+        else {
+            inimigo.corpo.velocity = ate.normalized() * VELOCIDADE_INIMIGO;
+        }
+    }
+
+    const Vector2D antes = inimigo.corpo.position;
+    inimigo.corpo.integrate(DT);
+    const Vector2D depois = inimigo.corpo.position;
+
+    Vector2D posicao(depois.x, antes.y);
+    if (colideComParede(mapa, inimigo.forma, posicao)) {
+        posicao.x = antes.x;
+    }
+    posicao.y = depois.y;
+    if (colideComParede(mapa, inimigo.forma, posicao)) {
+        posicao.y = antes.y;
+    }
+    inimigo.corpo.position = posicao;
+}
+
 void registrarTudo(GerenteColisao& gerente, const Jogador& jogador, const Saida& saida,
-    const std::vector<Item>& itens) {
+    const std::vector<Item>& itens, const std::vector<Inimigo>& inimigos) {
     gerente.limpar();
     gerente.registrar(PLAYER_ID, jogador.forma, jogador.corpo.position);
     gerente.registrar(saida.id, saida.forma, saida.posicao);
@@ -193,6 +276,25 @@ void registrarTudo(GerenteColisao& gerente, const Jogador& jogador, const Saida&
         if (item.ativo) {
             gerente.registrar(item.id, item.forma, item.posicao);
         }
+    }
+    for (const Inimigo& inimigo : inimigos) {
+        gerente.registrar(inimigo.id, inimigo.forma, inimigo.corpo.position);
+    }
+}
+
+bool ehInimigo(const std::vector<Inimigo>& inimigos, EntityId id) {
+    for (const Inimigo& inimigo : inimigos) {
+        if (inimigo.id == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void levarDano(Jogador& jogador) {
+    if (jogador.invulneravel <= 0.0f) {
+        jogador.vidas -= 1;
+        jogador.invulneravel = TEMPO_INVULNERAVEL;
     }
 }
 
@@ -206,7 +308,7 @@ Item* procurarItem(std::vector<Item>& itens, EntityId id) {
 }
 
 bool tratarColisoes(const std::vector<ParColisao>& pares, Jogador& jogador, const Saida& saida,
-    std::vector<Item>& itens) {
+    std::vector<Item>& itens, const std::vector<Inimigo>& inimigos) {
     bool chegouNaSaida = false;
 
     for (const ParColisao& par : pares) {
@@ -226,6 +328,11 @@ bool tratarColisoes(const std::vector<ParColisao>& pares, Jogador& jogador, cons
             continue;
         }
 
+        if (ehInimigo(inimigos, outro)) {
+            levarDano(jogador);
+            continue;
+        }
+
         Item* item = procurarItem(itens, outro);
         if (item == nullptr) {
             continue;
@@ -235,9 +342,8 @@ bool tratarColisoes(const std::vector<ParColisao>& pares, Jogador& jogador, cons
             jogador.pontos += PONTOS_MOEDA;
             item->ativo = false;
         }
-        else if (jogador.invulneravel <= 0.0f) {
-            jogador.vidas -= 1;
-            jogador.invulneravel = TEMPO_INVULNERAVEL;
+        else {
+            levarDano(jogador);
         }
     }
     return chegouNaSaida;
@@ -303,6 +409,17 @@ void desenharItens(sf::RenderWindow& janela, const std::vector<Item>& itens) {
     }
 }
 
+void desenharInimigos(sf::RenderWindow& janela, const std::vector<Inimigo>& inimigos) {
+    for (const Inimigo& inimigo : inimigos) {
+        const Vector2D meio = inimigo.forma.halfExtents;
+        sf::RectangleShape quadrado(sf::Vector2f(meio.x * 2.0f, meio.y * 2.0f));
+        quadrado.setOrigin(meio.x, meio.y);
+        quadrado.setPosition(inimigo.corpo.position.x, inimigo.corpo.position.y);
+        quadrado.setFillColor(sf::Color(170, 60, 200));
+        janela.draw(quadrado);
+    }
+}
+
 void desenharJogador(sf::RenderWindow& janela, const Jogador& jogador) {
     if (jogador.invulneravel > 0.0f && static_cast<int>(jogador.invulneravel * 10.0f) % 2 == 0) {
         return;
@@ -334,8 +451,9 @@ int main() {
     saida.id = gerente.novoId();
 
     std::vector<Item> itens;
+    std::vector<Inimigo> inimigos;
 
-    iniciarSala(mapa, jogador, saida, itens, gerente, semente);
+    iniciarSala(mapa, jogador, saida, itens, inimigos, gerente, semente);
     atualizarTitulo(janela, sala, jogador);
 
     while (janela.isOpen()) {
@@ -346,16 +464,19 @@ int main() {
             }
             if (evento.type == sf::Event::KeyPressed && evento.key.code == sf::Keyboard::R) {
                 semente++;
-                iniciarSala(mapa, jogador, saida, itens, gerente, semente);
+                iniciarSala(mapa, jogador, saida, itens, inimigos, gerente, semente);
             }
         }
 
         if (janela.hasFocus()) {
             atualizarJogador(jogador, mapa);
+            for (Inimigo& inimigo : inimigos) {
+                atualizarInimigo(inimigo, jogador, mapa);
+            }
         }
 
-        registrarTudo(gerente, jogador, saida, itens);
-        const bool chegouNaSaida = tratarColisoes(gerente.verificar(), jogador, saida, itens);
+        registrarTudo(gerente, jogador, saida, itens, inimigos);
+        const bool chegouNaSaida = tratarColisoes(gerente.verificar(), jogador, saida, itens, inimigos);
 
         if (jogador.vidas <= 0) {
             jogador.vidas = VIDAS_INICIAIS;
@@ -363,12 +484,12 @@ int main() {
             jogador.invulneravel = 0.0f;
             sala = 1;
             semente++;
-            iniciarSala(mapa, jogador, saida, itens, gerente, semente);
+            iniciarSala(mapa, jogador, saida, itens, inimigos, gerente, semente);
         }
         else if (chegouNaSaida) {
             sala++;
             semente++;
-            iniciarSala(mapa, jogador, saida, itens, gerente, semente);
+            iniciarSala(mapa, jogador, saida, itens, inimigos, gerente, semente);
         }
 
         atualizarTitulo(janela, sala, jogador);
@@ -377,6 +498,7 @@ int main() {
         desenharMapa(janela, mapa);
         desenharSaida(janela, saida);
         desenharItens(janela, itens);
+        desenharInimigos(janela, inimigos);
         desenharJogador(janela, jogador);
         janela.display();
     }
