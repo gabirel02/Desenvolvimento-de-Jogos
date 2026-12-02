@@ -1,4 +1,7 @@
 #include <SFML/Graphics.hpp>
+#include <algorithm>
+#include <cmath>
+#include <random>
 #include <string>
 #include <vector>
 #include "Dungeon2D.hpp"
@@ -20,10 +23,17 @@ const int QUANTIDADE_MOEDAS = 5;
 const int QUANTIDADE_ESPINHOS = 3;
 const float TEMPO_INVULNERAVEL = 1.0f;
 
-const int QUANTIDADE_INIMIGOS = 1;
+const int SALA_INICIO_TIROS = 2;
+const int SALA_INICIO_VENTO = 3;
+const int SALA_DOIS_INIMIGOS = 4;
 const float VELOCIDADE_INIMIGO = 120.0f;
 const float INTERVALO_RECALCULO = 0.5f;
 const float DISTANCIA_MINIMA_INIMIGO = 5.0f * TILE_SIZE;
+
+const float INTERVALO_TIRO = 2.0f;
+const float VELOCIDADE_PROJETIL = 300.0f;
+const float ALCANCE_TIRO = 8.0f * TILE_SIZE;
+const float FORCA_VENTO = 120.0f;
 
 struct Jogador {
     RigidBody2D corpo;
@@ -31,6 +41,7 @@ struct Jogador {
     int vidas = VIDAS_INICIAIS;
     int pontos = 0;
     float invulneravel = 0.0f;
+    bool noVento = false;
 };
 
 struct Saida {
@@ -56,6 +67,22 @@ struct Inimigo {
     std::vector<Vector2D> caminho;
     std::size_t proximoPonto = 0;
     float tempoParaRecalcular = 0.0f;
+    float tempoParaAtirar = INTERVALO_TIRO;
+};
+
+struct Projetil {
+    EntityId id = 0;
+    RigidBody2D corpo;
+    Collision2D forma;
+    bool ativo = true;
+};
+
+struct Vento {
+    EntityId id = 0;
+    Vector2D posicao;
+    Collision2D forma;
+    Vector2D direcao;
+    bool ativo = false;
 };
 
 void gerarSala(TileMap& mapa, unsigned semente) {
@@ -132,9 +159,10 @@ void posicionarItens(std::vector<Item>& itens, const TileMap& mapa, const Jogado
 }
 
 void posicionarInimigos(std::vector<Inimigo>& inimigos, const TileMap& mapa,
-    const Jogador& jogador, GerenteColisao& gerente) {
+    const Jogador& jogador, GerenteColisao& gerente, int sala) {
     inimigos.clear();
-    for (int i = 0; i < QUANTIDADE_INIMIGOS; ++i) {
+    const int quantidade = (sala >= SALA_DOIS_INIMIGOS) ? 2 : 1;
+    for (int i = 0; i < quantidade; ++i) {
         Inimigo inimigo;
         inimigo.id = gerente.novoId();
         inimigo.forma.halfExtents = Vector2D(20.0f, 20.0f);
@@ -160,13 +188,37 @@ void posicionarInimigos(std::vector<Inimigo>& inimigos, const TileMap& mapa,
     }
 }
 
+void posicionarVento(Vento& vento, const TileMap& mapa, unsigned semente, int sala) {
+    vento.ativo = (sala >= SALA_INICIO_VENTO);
+    if (!vento.ativo) {
+        return;
+    }
+
+    int col = 0;
+    int row = 0;
+    mapa.randomEmptyCell(col, row);
+    vento.posicao = mapa.toWorld(col, row);
+    vento.forma.halfExtents = Vector2D(1.5f * TILE_SIZE, 1.5f * TILE_SIZE);
+
+    const Vector2D direcoes[4] = {
+        Vector2D(1.0f, 0.0f), Vector2D(-1.0f, 0.0f),
+        Vector2D(0.0f, 1.0f), Vector2D(0.0f, -1.0f)
+    };
+    std::mt19937 gerador(semente);
+    vento.direcao = direcoes[gerador() % 4];
+}
+
 void iniciarSala(TileMap& mapa, Jogador& jogador, Saida& saida, std::vector<Item>& itens,
-    std::vector<Inimigo>& inimigos, GerenteColisao& gerente, unsigned semente) {
+    std::vector<Inimigo>& inimigos, std::vector<Projetil>& projeteis, Vento& vento,
+    GerenteColisao& gerente, unsigned semente, int sala) {
     gerarSala(mapa, semente);
     posicionarJogador(jogador, mapa);
+    jogador.noVento = false;
     posicionarSaida(saida, mapa, jogador);
     posicionarItens(itens, mapa, jogador, saida, gerente);
-    posicionarInimigos(inimigos, mapa, jogador, gerente);
+    posicionarInimigos(inimigos, mapa, jogador, gerente, sala);
+    posicionarVento(vento, mapa, semente, sala);
+    projeteis.clear();
 }
 
 Vector2D lerDirecao() {
@@ -203,8 +255,11 @@ bool colideComParede(const TileMap& mapa, const Collision2D& forma, const Vector
     return false;
 }
 
-void atualizarJogador(Jogador& jogador, const TileMap& mapa) {
+void atualizarJogador(Jogador& jogador, const TileMap& mapa, const Vento& vento) {
     jogador.corpo.velocity = lerDirecao() * VELOCIDADE_JOGADOR;
+    if (jogador.noVento) {
+        jogador.corpo.velocity += vento.direcao * FORCA_VENTO;
+    }
 
     const Vector2D antes = jogador.corpo.position;
     jogador.corpo.integrate(DT);
@@ -229,7 +284,43 @@ void atualizarJogador(Jogador& jogador, const TileMap& mapa) {
     }
 }
 
-void atualizarInimigo(Inimigo& inimigo, const Jogador& jogador, const TileMap& mapa) {
+void atirar(Inimigo& inimigo, const Jogador& jogador, std::vector<Projetil>& projeteis,
+    GerenteColisao& gerente) {
+    inimigo.tempoParaAtirar -= DT;
+    if (inimigo.tempoParaAtirar > 0.0f) {
+        return;
+    }
+
+    const Vector2D ate = jogador.corpo.position - inimigo.corpo.position;
+    if (ate.length_squared() <= 0.0f || ate.length() > ALCANCE_TIRO) {
+        return;
+    }
+
+    Projetil tiro;
+    tiro.id = gerente.novoId();
+    tiro.forma.halfExtents = Vector2D(8.0f, 8.0f);
+    tiro.corpo.position = inimigo.corpo.position;
+    tiro.corpo.velocity = ate.normalized() * VELOCIDADE_PROJETIL;
+    projeteis.push_back(tiro);
+
+    inimigo.tempoParaAtirar = INTERVALO_TIRO;
+}
+
+void atualizarProjeteis(std::vector<Projetil>& projeteis, const TileMap& mapa) {
+    projeteis.erase(std::remove_if(projeteis.begin(), projeteis.end(),
+        [](const Projetil& tiro) { return !tiro.ativo; }),
+        projeteis.end());
+
+    for (Projetil& tiro : projeteis) {
+        tiro.corpo.integrate(DT);
+        if (colideComParede(mapa, tiro.forma, tiro.corpo.position)) {
+            tiro.ativo = false;
+        }
+    }
+}
+
+void atualizarInimigo(Inimigo& inimigo, const Jogador& jogador, const TileMap& mapa,
+    std::vector<Projetil>& projeteis, GerenteColisao& gerente, int sala) {
     inimigo.tempoParaRecalcular -= DT;
     if (inimigo.tempoParaRecalcular <= 0.0f) {
         const PathFind buscador(mapa.data(), mapa.width(), mapa.height());
@@ -265,13 +356,26 @@ void atualizarInimigo(Inimigo& inimigo, const Jogador& jogador, const TileMap& m
         posicao.y = antes.y;
     }
     inimigo.corpo.position = posicao;
+
+    if (sala >= SALA_INICIO_TIROS) {
+        atirar(inimigo, jogador, projeteis, gerente);
+    }
 }
 
 void registrarTudo(GerenteColisao& gerente, const Jogador& jogador, const Saida& saida,
-    const std::vector<Item>& itens, const std::vector<Inimigo>& inimigos) {
+    const std::vector<Item>& itens, const std::vector<Inimigo>& inimigos,
+    const std::vector<Projetil>& projeteis, const Vento& vento) {
     gerente.limpar();
     gerente.registrar(PLAYER_ID, jogador.forma, jogador.corpo.position);
     gerente.registrar(saida.id, saida.forma, saida.posicao);
+    if (vento.ativo) {
+        gerente.registrar(vento.id, vento.forma, vento.posicao);
+    }
+    for (const Projetil& tiro : projeteis) {
+        if (tiro.ativo) {
+            gerente.registrar(tiro.id, tiro.forma, tiro.corpo.position);
+        }
+    }
     for (const Item& item : itens) {
         if (item.ativo) {
             gerente.registrar(item.id, item.forma, item.posicao);
@@ -307,9 +411,20 @@ Item* procurarItem(std::vector<Item>& itens, EntityId id) {
     return nullptr;
 }
 
+Projetil* procurarProjetil(std::vector<Projetil>& projeteis, EntityId id) {
+    for (Projetil& tiro : projeteis) {
+        if (tiro.id == id) {
+            return &tiro;
+        }
+    }
+    return nullptr;
+}
+
 bool tratarColisoes(const std::vector<ParColisao>& pares, Jogador& jogador, const Saida& saida,
-    std::vector<Item>& itens, const std::vector<Inimigo>& inimigos) {
+    std::vector<Item>& itens, const std::vector<Inimigo>& inimigos,
+    std::vector<Projetil>& projeteis, const Vento& vento) {
     bool chegouNaSaida = false;
+    jogador.noVento = false;
 
     for (const ParColisao& par : pares) {
         EntityId outro = 0;
@@ -328,8 +443,20 @@ bool tratarColisoes(const std::vector<ParColisao>& pares, Jogador& jogador, cons
             continue;
         }
 
+        if (vento.ativo && outro == vento.id) {
+            jogador.noVento = true;
+            continue;
+        }
+
         if (ehInimigo(inimigos, outro)) {
             levarDano(jogador);
+            continue;
+        }
+
+        Projetil* tiro = procurarProjetil(projeteis, outro);
+        if (tiro != nullptr) {
+            levarDano(jogador);
+            tiro->ativo = false;
             continue;
         }
 
@@ -384,6 +511,53 @@ void desenharSaida(sf::RenderWindow& janela, const Saida& saida) {
     porta.setPosition(saida.posicao.x, saida.posicao.y);
     porta.setFillColor(sf::Color(60, 180, 90));
     janela.draw(porta);
+}
+
+void desenharVento(sf::RenderWindow& janela, const Vento& vento) {
+    if (!vento.ativo) {
+        return;
+    }
+
+    const Vector2D meio = vento.forma.halfExtents;
+    sf::RectangleShape area(sf::Vector2f(meio.x * 2.0f, meio.y * 2.0f));
+    area.setOrigin(meio.x, meio.y);
+    area.setPosition(vento.posicao.x, vento.posicao.y);
+    area.setFillColor(sf::Color(120, 200, 255, 60));
+    janela.draw(area);
+
+    const float angulo = std::atan2(vento.direcao.y, vento.direcao.x) * 180.0f / 3.14159265f + 90.0f;
+    for (int i = -1; i <= 1; ++i) {
+        sf::CircleShape seta(12.0f, 3);
+        seta.setOrigin(12.0f, 12.0f);
+        seta.setRotation(angulo);
+        seta.setPosition(vento.posicao.x + i * TILE_SIZE * vento.direcao.y,
+            vento.posicao.y - i * TILE_SIZE * vento.direcao.x);
+        seta.setFillColor(sf::Color(170, 225, 255, 160));
+        janela.draw(seta);
+    }
+}
+
+void desenharProjeteis(sf::RenderWindow& janela, const std::vector<Projetil>& projeteis) {
+    for (const Projetil& tiro : projeteis) {
+        const float raio = tiro.forma.halfExtents.x;
+        sf::CircleShape bola(raio);
+        bola.setOrigin(raio, raio);
+        bola.setPosition(tiro.corpo.position.x, tiro.corpo.position.y);
+        bola.setFillColor(sf::Color(255, 140, 40));
+        janela.draw(bola);
+    }
+}
+
+void desenharPlacar(sf::RenderWindow& janela, const sf::Font& fonte, int sala, const Jogador& jogador) {
+    const std::string linha = "Sala: " + std::to_string(sala) +
+        "     Vidas: " + std::to_string(jogador.vidas) +
+        "     Pontos: " + std::to_string(jogador.pontos);
+    sf::Text texto(linha, fonte, 32);
+    texto.setFillColor(sf::Color::White);
+    texto.setOutlineColor(sf::Color::Black);
+    texto.setOutlineThickness(2.0f);
+    texto.setPosition(16.0f, 10.0f);
+    janela.draw(texto);
 }
 
 void desenharItens(sf::RenderWindow& janela, const std::vector<Item>& itens) {
@@ -450,10 +624,18 @@ int main() {
     Saida saida;
     saida.id = gerente.novoId();
 
+    Vento vento;
+    vento.id = gerente.novoId();
+
     std::vector<Item> itens;
     std::vector<Inimigo> inimigos;
+    std::vector<Projetil> projeteis;
 
-    iniciarSala(mapa, jogador, saida, itens, inimigos, gerente, semente);
+    sf::Font fonte;
+    const bool temFonte = fonte.loadFromFile("arial.ttf") ||
+        fonte.loadFromFile("C:/Windows/Fonts/arial.ttf");
+
+    iniciarSala(mapa, jogador, saida, itens, inimigos, projeteis, vento, gerente, semente, sala);
     atualizarTitulo(janela, sala, jogador);
 
     while (janela.isOpen()) {
@@ -464,19 +646,21 @@ int main() {
             }
             if (evento.type == sf::Event::KeyPressed && evento.key.code == sf::Keyboard::R) {
                 semente++;
-                iniciarSala(mapa, jogador, saida, itens, inimigos, gerente, semente);
+                iniciarSala(mapa, jogador, saida, itens, inimigos, projeteis, vento, gerente, semente, sala);
             }
         }
 
         if (janela.hasFocus()) {
-            atualizarJogador(jogador, mapa);
+            atualizarJogador(jogador, mapa, vento);
             for (Inimigo& inimigo : inimigos) {
-                atualizarInimigo(inimigo, jogador, mapa);
+                atualizarInimigo(inimigo, jogador, mapa, projeteis, gerente, sala);
             }
+            atualizarProjeteis(projeteis, mapa);
         }
 
-        registrarTudo(gerente, jogador, saida, itens, inimigos);
-        const bool chegouNaSaida = tratarColisoes(gerente.verificar(), jogador, saida, itens, inimigos);
+        registrarTudo(gerente, jogador, saida, itens, inimigos, projeteis, vento);
+        const bool chegouNaSaida = tratarColisoes(gerente.verificar(), jogador, saida, itens,
+            inimigos, projeteis, vento);
 
         if (jogador.vidas <= 0) {
             jogador.vidas = VIDAS_INICIAIS;
@@ -484,22 +668,27 @@ int main() {
             jogador.invulneravel = 0.0f;
             sala = 1;
             semente++;
-            iniciarSala(mapa, jogador, saida, itens, inimigos, gerente, semente);
+            iniciarSala(mapa, jogador, saida, itens, inimigos, projeteis, vento, gerente, semente, sala);
         }
         else if (chegouNaSaida) {
             sala++;
             semente++;
-            iniciarSala(mapa, jogador, saida, itens, inimigos, gerente, semente);
+            iniciarSala(mapa, jogador, saida, itens, inimigos, projeteis, vento, gerente, semente, sala);
         }
 
         atualizarTitulo(janela, sala, jogador);
 
         janela.clear(sf::Color::Black);
         desenharMapa(janela, mapa);
+        desenharVento(janela, vento);
         desenharSaida(janela, saida);
         desenharItens(janela, itens);
         desenharInimigos(janela, inimigos);
+        desenharProjeteis(janela, projeteis);
         desenharJogador(janela, jogador);
+        if (temFonte) {
+            desenharPlacar(janela, fonte, sala, jogador);
+        }
         janela.display();
     }
     return 0;
