@@ -1,0 +1,115 @@
+	O main.cpp é o jogo em si. Ele usa as classes feitas na disciplina
+	(Vector2D, Collision2D, RigidBody2D, Dungeon2D, TileMap, PathFind e o
+	GerenteColisao) e o SFML para janela, desenho e teclado.
+	Em cada sala, o jogador (quadrado azul) anda com as setas pela masmorra,
+	pega moedas, desvia de espinhos, de um inimigo que o persegue e dos
+	tiros dele, e procura a saída (quadrado verde) para ir à sala seguinte.
+	Ele começa com 3 vidas; ao perder todas, o jogo volta à sala 1 com os
+	pontos zerados. A tecla R gera outra sala.
+	O mapa é uma matriz de 25 x 15 tiles de 64 pixels, desenhada com uma
+	câmera (sf::View) que ajusta o mapa inteiro à janela de 1000 x 600.
+	As constantes do topo do arquivo (velocidades, quantidades, tempos)
+	concentram os números ajustáveis do jogo.
+
+Estruturas
+	Jogador: guarda o RigidBody2D (posição e velocidade), a forma de
+	colisão, as vidas, os pontos, o tempo de invulnerabilidade e se está
+	dentro da área de vento.
+	Saida: id, posição e forma da porta da sala.
+	Item: moeda ou espinho, com id, posição, forma e um campo "ativo" (a
+	moeda pega fica inativa).
+	Inimigo: id, RigidBody2D, forma, o caminho calculado pelo PathFind, o
+	próximo ponto desse caminho e dois temporizadores (recalcular o caminho
+	e atirar).
+	Projetil: id, RigidBody2D, forma e o campo "ativo".
+	Vento: id, posição, forma (3 x 3 tiles), direção e se está ativo.
+	Todo objeto que colide recebe um id único do GerenteColisao.
+
+Geração da sala
+	gerarSala: cria uma Dungeon2D de 25 x 15 com uma semente e transforma
+	em TileMap (loadFromDungeon). A mesma semente gera sempre a mesma sala.
+	posicionarJogador: sorteia uma célula vazia (randomEmptyCell) e coloca o
+	jogador no centro dela, com velocidade zero.
+	posicionarSaida: sorteia 20 células vazias e fica com a mais distante do
+	jogador, para a sala exigir caminhada.
+	posicaoLivreLonge: devolve uma célula vazia a mais de 2 tiles do jogador
+	e diferente da saída, para itens não nascerem em cima deles.
+	criarItem e posicionarItens: criam 5 moedas e 3 espinhos, cada um com
+	id e tamanho próprio (a moeda é menor).
+	posicionarInimigos: cria 1 inimigo, ou 2 a partir da sala 4. Ele nasce
+	em uma célula a pelo menos 5 tiles do jogador (ou a mais distante entre
+	50 tentativas).
+	posicionarVento: a partir da sala 3, sorteia o centro de uma área de
+	3 x 3 tiles e uma direção entre as quatro (direita, esquerda, baixo e
+	cima), com um gerador mt19937 (da biblioteca <random>) iniciado com a semente.
+	iniciarSala: chama todas as funções acima na ordem certa e esvazia a
+	lista de projéteis. É usada no começo do jogo, ao trocar de sala, ao
+	perder todas as vidas e ao apertar R.
+
+Movimento e paredes
+	lerDirecao: lê as quatro setas (isKeyPressed) e monta um vetor de
+	direção. Se for diagonal, normaliza, para que andar na diagonal não seja
+	mais rápido.
+	colideComParede: calcula a caixa do objeto (bounds) e converte seus dois
+	cantos para índices de célula (toIndices). Se alguma célula coberta for
+	parede, ou estiver fora do mapa, retorna verdadeiro. O canto máximo é
+	diminuído em 0,01 para uma caixa que apenas encosta na borda de um tile
+	não contar como estando dentro dele.
+	atualizarJogador: a velocidade vem da direção lida vezes a velocidade do
+	jogador, somada à força do vento quando ele está na área de vento.
+	Depois chama integrate (RigidBody2D) com o DT fixo de 1/60 s. O
+	movimento é testado separadamente no eixo x e no eixo y; se um eixo
+	bate na parede, só ele é desfeito. Isso faz o jogador deslizar pela
+	parede em vez de grudar nela. Por fim, reduz o tempo de invulnerabilidade.
+
+Inimigo
+	atualizarInimigo: a cada 0,5 s chama o PathFind::findPath entre o
+	inimigo e o jogador e guarda o caminho. Em seguida, anda em direção ao
+	próximo ponto do caminho (velocidade de 120 px/s, menor que a do
+	jogador); quando chega perto do ponto (menos de 4 px), passa ao
+	seguinte. O movimento usa integrate e a mesma checagem de parede por
+	eixo do jogador. Da sala 2 em diante, chama atirar.
+	atirar: reduz o temporizador do inimigo; quando zera e o jogador está a
+	menos de 8 tiles, cria um Projetil na posição do inimigo, com velocidade
+	de 300 px/s na direção do jogador (vetor normalizado), e reinicia o
+	temporizador (2 s).
+	atualizarProjeteis: remove os projéteis inativos, move os demais com
+	integrate e desativa os que batem em parede.
+
+Colisões (usando o GerenteColisao)
+	registrarTudo: a cada quadro, esvazia o gerente e registra o jogador, a
+	saída, a área de vento (se ativa), os projéteis ativos, as moedas e
+	espinhos ativos e os inimigos.
+	tratarColisoes: recebe a lista de pares de verificar() e procura os que
+	envolvem o jogador (PLAYER_ID). Conforme o outro objeto:
+	- saída: o jogo deve passar para a próxima sala (a função retorna
+	  verdadeiro);
+	- área de vento: marca o jogador como "no vento" para o próximo quadro;
+	- inimigo ou projétil: o jogador leva dano (o projétil é desativado);
+	- moeda: soma 10 pontos e desativa a moeda;
+	- espinho: o jogador leva dano.
+	levarDano: tira uma vida, mas só se o jogador não estiver invulnerável;
+	depois ativa 1 segundo de invulnerabilidade, para um contato contínuo
+	não tirar as 3 vidas de uma vez. Durante esse tempo o jogador pisca.
+	ehInimigo, procurarItem e procurarProjetil: procuram um objeto pelo id.
+
+Desenho
+	desenharMapa pinta cada tile (parede ou chão); desenharSaida,
+	desenharItens (moeda amarela redonda, espinho vermelho triangular),
+	desenharInimigos (roxo), desenharProjeteis (laranja), desenharVento
+	(área azul translúcida com setas apontando a direção) e desenharJogador
+	(azul, pisca quando invulnerável).
+	desenharPlacar: escreve "Sala, Vidas e Pontos" no topo da tela com
+	sf::Text, atualizarTitulo repete as informações no título da
+	janela, só quando o texto muda.
+
+Laço principal (main)
+	Cria a janela, a câmera, o mapa, o gerente e os objetos, e inicia a
+	sala 1. A cada quadro (60 por segundo): trata os eventos (fechar a
+	janela, tecla R); se a janela estiver em foco, atualiza jogador,
+	inimigos e projéteis; registra tudo no gerente e trata as colisões; se
+	as vidas acabaram, reinicia o jogo na sala 1; se o jogador chegou na
+	saída, passa para a próxima sala (sala + 1, semente + 1, mantendo vidas
+	e pontos); por fim, desenha tudo.
+	Dificuldade por sala: sala 1 com 1 inimigo que só persegue; sala 2 com
+	tiros; sala 3 com vento; a partir da sala 4, 2 inimigos.

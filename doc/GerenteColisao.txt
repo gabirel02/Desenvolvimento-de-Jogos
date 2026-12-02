@@ -1,0 +1,43 @@
+O GerenteColisao.cpp implementa a classe GerenteColisao, declarada no
+	GerenteColisao.hpp. Ela é o gerente de colisões, o jogo registra nela as caixas de 
+	colisão de tudo que existe na sala e pergunta quem está encostando em quem. A classe 
+	só avisa quais pares colidem; quem decide o que fazer com cada colisão (perder vida, pegar
+	moeda) é o main.cpp. Cada objeto é guardado como um Registro: o identificador (EntityId) e a
+	AABB já calculada na posição atual. Os registros ficam em um std::vector. O teste de colisão 
+	em si reaproveita o AABB::intersects do Collision2D.cpp. Os identificadores começam em 
+	INITIAL_ENTITY_ID (1000), definido no Global.hpp, e o jogador usa o PLAYER_ID, que também vem de lá.
+
+novoId
+	Entrega um identificador novo e único para um objeto do jogo. Retorna o
+	valor de m_proximoId e depois soma 1 nele (m_proximoId++), então cada
+	chamada devolve um número diferente da anterior. Cada moeda, espinho,
+	inimigo, projétil, a saída e a área de vento pedem o seu id aqui.
+	Exemplo: a primeira chamada devolve 1000, a segunda 1001, e assim por
+	diante.
+
+registrar
+	Guarda um objeto na lista de colisão do quadro atual. Recebe o id, a
+	forma de colisão (Collision2D) e a posição do objeto. Monta um Registro
+	com o id e com a caixa obtida em forma.bounds(posicao), que é a posição
+	menos e mais halfExtents, e coloca no fim do vector.
+	Como a caixa é calculada no momento do registro, o objeto precisa ser
+	registrado de novo a cada quadro, já que ele pode ter se movido.
+	Exemplo: um objeto de halfExtents (24, 24) em (100, 100) é guardado como
+	a caixa de (76, 76) a (124, 124).
+
+limpar
+	Esvazia a lista de registros (clear do vector). O main chama a função
+	no começo de cada quadro, antes de registrar tudo de novo, para que não
+	sobrem caixas de posições antigas. O m_proximoId não é alterado, então
+	os ids já entregues continuam únicos.
+
+verificar
+	Procura todos os pares de objetos que estão colidindo e devolve a
+	lista deles, cada par com os dois ids (ParColisao). Usei dois laços
+	for: o i percorre todos os registros e o j começa em i + 1. Assim cada
+	par é testado uma única vez e nenhum objeto é comparado com ele mesmo.
+	Para cada par, chama caixa.intersects da AABB; se for verdadeiro, o par
+	vai para a lista. A função é const, porque só lê os registros.
+	Exemplo: com o jogador em (100, 100) e uma moeda em (110, 100), a lista
+	devolvida tem um par com o PLAYER_ID e o id da moeda. Uma moeda do
+	outro lado da sala não entra na lista.
